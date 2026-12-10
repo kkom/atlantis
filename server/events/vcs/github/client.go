@@ -7,6 +7,7 @@ package github
 import (
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
@@ -29,6 +30,13 @@ import (
 // maxCommentLength is the maximum number of chars allowed in a single comment
 // by GitHub.
 const maxCommentLength = 65536
+
+// mergeAsyncTimeout is how long Atlantis waits for GitHub to finish an
+// asynchronous merge.
+const mergeAsyncTimeout = 5 * time.Minute
+
+// mergeAsyncPollInterval is a variable so that tests can shorten it.
+var mergeAsyncPollInterval = 2 * time.Second
 
 func (g *Client) IsAtlantisUser(_ models.Repo, user models.User) (bool, error) {
 	return g.user != "" && user.Username != "" && strings.EqualFold(g.user, user.Username), nil
@@ -1140,6 +1148,12 @@ func (g *Client) MergePull(logger logging.SimpleLogging, pull models.PullRequest
 	if resp != nil {
 		logger.Debug("POST /repos/%v/%v/pulls/%d/merge returned: %v", repo.Owner, repo.Name, pull.Num, resp.StatusCode)
 	}
+	// GitHub answers 403 to a merge of a pull request in a stack.
+	if resp != nil && resp.StatusCode == http.StatusForbidden {
+		if unmergedBelow, inStack := g.unmergedPullsBelow(logger, pull); inStack {
+			return g.mergeStackedPull(logger, pull, method, unmergedBelow)
+		}
+	}
 	if err != nil {
 		return fmt.Errorf("merging pull request: %w", err)
 	}
@@ -1147,6 +1161,109 @@ func (g *Client) MergePull(logger logging.SimpleLogging, pull models.PullRequest
 		return fmt.Errorf("could not merge pull request: %s", mergeResult.GetMessage())
 	}
 	return nil
+}
+
+// unmergedPullsBelow returns the unmerged pull requests below the pull request
+// in its stack. inStack is false if GitHub lists no stack that contains it.
+func (g *Client) unmergedPullsBelow(logger logging.SimpleLogging, pull models.PullRequest) (unmerged []string, inStack bool) {
+	owner, name := pull.BaseRepo.Owner, pull.BaseRepo.Name
+	logger.Debug("GET /repos/%v/%v/stacks?pull_request=%d", owner, name, pull.Num)
+	stacks, resp, err := g.client.PullRequests.ListStacks(g.ctx, owner, name, &github.PullRequestListStacksOptions{PullRequest: pull.Num})
+	if err != nil {
+		// GitHub answers 404 where it has no stacks.
+		if resp != nil && resp.StatusCode == http.StatusNotFound {
+			logger.Debug("listing stacks of pull request %d failed with error %q", pull.Num, err)
+		} else {
+			logger.Warn("listing stacks of pull request %d failed with error %q", pull.Num, err)
+		}
+		return nil, false
+	}
+	for _, stack := range stacks {
+		unmerged = nil
+		for _, stacked := range stack.PullRequests {
+			if stacked.Number == pull.Num {
+				return unmerged, true
+			}
+			if stacked.MergedAt == nil {
+				unmerged = append(unmerged, fmt.Sprintf("#%d", stacked.Number))
+			}
+		}
+	}
+	return nil, false
+}
+
+// mergeStackedPull merges a pull request in a stack with the asynchronous
+// merge endpoint, the only endpoint that merges stacked pull requests, and
+// waits for the result.
+func (g *Client) mergeStackedPull(logger logging.SimpleLogging, pull models.PullRequest, method string, unmergedBelow []string) error {
+	// The asynchronous merge endpoint also merges every pull request below
+	// this one, and Atlantis has only applied the plans of this one.
+	if len(unmergedBelow) > 0 {
+		return fmt.Errorf("could not merge pull request: it is stacked on unmerged pull requests %s, merge them first", strings.Join(unmergedBelow, ", "))
+	}
+	owner, name, num := pull.BaseRepo.Owner, pull.BaseRepo.Name, pull.Num
+	ctx, cancel := context.WithTimeout(g.ctx, mergeAsyncTimeout)
+	defer cancel()
+
+	request := github.PullRequestMergeAsyncRequest{
+		MergeMethod: &method,
+		MergeAction: github.Ptr("direct_merge"),
+	}
+	// GitHub cancels the merge if the head is no longer the commit that Atlantis applied.
+	if pull.HeadCommit != "" {
+		request.SHA = &pull.HeadCommit
+	}
+	logger.Debug("PUT /repos/%v/%v/pulls/%d/merge-async", owner, name, num)
+	result, err := asyncMergeResult(g.client.PullRequests.MergeAsync(ctx, owner, name, num, request))
+	if err != nil {
+		return fmt.Errorf("merging pull request asynchronously: %w", err)
+	}
+	if result.GetStatus() == "pending" {
+		uuid := result.GetDetails().GetUUID()
+		if uuid == "" {
+			return errors.New("merging pull request asynchronously: GitHub returned a pending merge without a uuid")
+		}
+		if result, err = g.waitForAsyncMerge(ctx, logger, pull, uuid); err != nil {
+			return err
+		}
+	}
+	if result.GetStatus() != "merged" {
+		return fmt.Errorf("could not merge pull request: asynchronous merge ended %s: %s", result.GetStatus(), result.GetDetails().GetMessage())
+	}
+	return nil
+}
+
+// asyncMergeResult returns the result of a call to an asynchronous merge
+// endpoint. go-github returns GitHub's 202 response as an AcceptedError that
+// holds the body.
+func asyncMergeResult(result *github.PullRequestMergeAsyncResult, _ *github.Response, err error) (*github.PullRequestMergeAsyncResult, error) {
+	var accepted *github.AcceptedError
+	if errors.As(err, &accepted) {
+		result = &github.PullRequestMergeAsyncResult{}
+		err = json.Unmarshal(accepted.Raw, result)
+	}
+	return result, err
+}
+
+// waitForAsyncMerge polls an asynchronous merge until it is no longer pending.
+func (g *Client) waitForAsyncMerge(ctx context.Context, logger logging.SimpleLogging, pull models.PullRequest, uuid string) (*github.PullRequestMergeAsyncResult, error) {
+	owner, name, num := pull.BaseRepo.Owner, pull.BaseRepo.Name, pull.Num
+	for {
+		logger.Debug("GET /repos/%v/%v/pulls/%d/merge-async/%s", owner, name, num, uuid)
+		result, err := asyncMergeResult(g.client.PullRequests.GetMergeAsyncResult(ctx, owner, name, num, uuid))
+		if err == nil && result.GetStatus() != "pending" {
+			return result, nil
+		}
+		// GitHub has accepted the merge, so a failed poll is retried until the timeout.
+		if err != nil {
+			logger.Warn("getting result of asynchronous merge %q failed, retrying with error %q", uuid, err)
+		}
+		select {
+		case <-ctx.Done():
+			return nil, fmt.Errorf("waiting for asynchronous merge %s, which GitHub may still complete: %w", uuid, ctx.Err())
+		case <-time.After(mergeAsyncPollInterval):
+		}
+	}
 }
 
 // MarkdownPullLink specifies the string used in a pull request comment to reference another pull request.
