@@ -54,6 +54,18 @@ The `method` must be one of:
 
 This is currently only implemented for the GitHub VCS.
 
+## Stacked pull requests on GitHub
+
+Atlantis can automerge a pull request that is in a GitHub pull request stack.
+GitHub merges a stacked pull request together with every pull request below it
+in the stack. Atlantis applies the plans of one pull request only, so it
+automerges a stacked pull request only once all the pull requests below it are
+merged. Otherwise the automerge fails, and Atlantis comments which pull requests
+to merge first.
+
+Atlantis merges a stacked pull request directly, so the automerge fails if the
+base branch requires a merge queue.
+
 ## Requirements
 
 ### All Plans Must Succeed

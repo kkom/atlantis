@@ -1369,6 +1369,172 @@ func TestClient_MergePullHandlesError(t *testing.T) {
 	}
 }
 
+// Test that a pull request in a stack, which GitHub refuses to merge with the
+// merge endpoint, merges with the asynchronous merge endpoint.
+func TestClient_MergePullStacked(t *testing.T) {
+	logger := logging.NewNoopLogger(t)
+	defer github.SetMergeAsyncPollInterval(time.Millisecond)()
+	type poll struct {
+		code int
+		body string
+	}
+	const (
+		pollUUID   = "7c9e6679-7425-40de-944b-e07fc1f90ae7"
+		pollMerged = `{"status":"merged","details":{"message":"Pull Request successfully merged","sha":"6dcb09b5b57875f334f61aebed695e2e4193db5e"}}`
+	)
+	pollPending := fmt.Sprintf(`{"status":"pending","details":{"message":"Merge request accepted","uuid":%q,"merge_method":"merge","merge_action":"direct_merge","expected_head_sha":"6dcb09b5b57875f334f61aebed695e2e4193db5e"}}`, pollUUID)
+	const (
+		stackedMessage    = "Merging stacked PRs via this endpoint is not supported. Use the asynchronous merge endpoint instead."
+		stackBottomMerged = `[{"number":7,"pull_requests":[{"number":3,"state":"closed","merged_at":"2026-01-02T03:04:05Z"},{"number":1,"state":"open","merged_at":null},{"number":2,"state":"open","merged_at":null}]}]`
+		stackBottomOpen   = `[{"number":7,"pull_requests":[{"number":3,"state":"open","merged_at":null},{"number":4,"state":"closed","merged_at":"2026-01-02T03:04:05Z"},{"number":5,"state":"open","merged_at":null},{"number":1,"state":"open","merged_at":null},{"number":2,"state":"open","merged_at":null}]}]`
+	)
+	cases := map[string]struct {
+		mergeMessage string
+		// stacks is the body of the stacks response, or empty for a 404.
+		stacks      string
+		polls       []poll
+		expRequests []string
+		expErr      string
+	}{
+		"merged": {
+			mergeMessage: stackedMessage,
+			stacks:       stackBottomMerged,
+			polls:        []poll{{200, pollMerged}},
+			expRequests: []string{
+				"PUT /api/v3/repos/owner/repo/pulls/1/merge",
+				"GET /api/v3/repos/owner/repo/stacks?pull_request=1",
+				"PUT /api/v3/repos/owner/repo/pulls/1/merge-async",
+				"GET /api/v3/repos/owner/repo/pulls/1/merge-async/7c9e6679-7425-40de-944b-e07fc1f90ae7",
+			},
+		},
+		"merged after pending and failed polls": {
+			mergeMessage: stackedMessage,
+			stacks:       stackBottomMerged,
+			polls:        []poll{{202, pollPending}, {200, pollPending}, {404, `{"message":"Not Found"}`}, {200, pollMerged}},
+			expRequests: []string{
+				"PUT /api/v3/repos/owner/repo/pulls/1/merge",
+				"GET /api/v3/repos/owner/repo/stacks?pull_request=1",
+				"PUT /api/v3/repos/owner/repo/pulls/1/merge-async",
+				"GET /api/v3/repos/owner/repo/pulls/1/merge-async/7c9e6679-7425-40de-944b-e07fc1f90ae7",
+				"GET /api/v3/repos/owner/repo/pulls/1/merge-async/7c9e6679-7425-40de-944b-e07fc1f90ae7",
+				"GET /api/v3/repos/owner/repo/pulls/1/merge-async/7c9e6679-7425-40de-944b-e07fc1f90ae7",
+				"GET /api/v3/repos/owner/repo/pulls/1/merge-async/7c9e6679-7425-40de-944b-e07fc1f90ae7",
+			},
+		},
+		"failed": {
+			mergeMessage: stackedMessage,
+			stacks:       stackBottomMerged,
+			polls:        []poll{{200, `{"status":"failed","details":{"message":"Required status check \"atlantis/apply\" is expected."}}`}},
+			expRequests: []string{
+				"PUT /api/v3/repos/owner/repo/pulls/1/merge",
+				"GET /api/v3/repos/owner/repo/stacks?pull_request=1",
+				"PUT /api/v3/repos/owner/repo/pulls/1/merge-async",
+				"GET /api/v3/repos/owner/repo/pulls/1/merge-async/7c9e6679-7425-40de-944b-e07fc1f90ae7",
+			},
+			expErr: `could not merge pull request: asynchronous merge ended failed: Required status check "atlantis/apply" is expected.`,
+		},
+		"unmerged pull requests below": {
+			mergeMessage: stackedMessage,
+			stacks:       stackBottomOpen,
+			expRequests: []string{
+				"PUT /api/v3/repos/owner/repo/pulls/1/merge",
+				"GET /api/v3/repos/owner/repo/stacks?pull_request=1",
+			},
+			expErr: "could not merge pull request: it is stacked on unmerged pull requests #3, #5, merge them first",
+		},
+		"forbidden outside a stack": {
+			mergeMessage: "Resource not accessible by integration",
+			stacks:       `[]`,
+			expRequests: []string{
+				"PUT /api/v3/repos/owner/repo/pulls/1/merge",
+				"GET /api/v3/repos/owner/repo/stacks?pull_request=1",
+			},
+			expErr: "403 Resource not accessible by integration []",
+		},
+		"forbidden where GitHub has no stacks": {
+			mergeMessage: "Resource not accessible by integration",
+			expRequests: []string{
+				"PUT /api/v3/repos/owner/repo/pulls/1/merge",
+				"GET /api/v3/repos/owner/repo/stacks?pull_request=1",
+			},
+			expErr: "403 Resource not accessible by integration []",
+		},
+	}
+
+	jsBytes, err := os.ReadFile("testdata/repo.json")
+	Ok(t, err)
+
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			var requests []string
+			testServer := httptest.NewTLSServer(
+				http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.RequestURI == "/api/v3/repos/owner/repo" {
+						w.Write(jsBytes) // nolint: errcheck
+						return
+					}
+					requests = append(requests, r.Method+" "+r.RequestURI)
+					switch r.RequestURI {
+					case "/api/v3/repos/owner/repo/pulls/1/merge":
+						w.WriteHeader(http.StatusForbidden)
+						fmt.Fprintf(w, `{"message":%q}`, c.mergeMessage) // nolint: errcheck
+					case "/api/v3/repos/owner/repo/stacks?pull_request=1":
+						if c.stacks == "" {
+							http.Error(w, `{"message":"Not Found"}`, http.StatusNotFound)
+							return
+						}
+						w.Write([]byte(c.stacks)) // nolint: errcheck
+					case "/api/v3/repos/owner/repo/pulls/1/merge-async":
+						body, err := io.ReadAll(r.Body)
+						if expBody := `{"merge_method":"merge","merge_action":"direct_merge","sha":"6dcb09b5b57875f334f61aebed695e2e4193db5e"}` + "\n"; err != nil || string(body) != expBody {
+							t.Errorf("got merge-async body %q with error %v, want %q", body, err, expBody)
+						}
+						w.WriteHeader(http.StatusAccepted)
+						w.Write([]byte(pollPending)) // nolint: errcheck
+					case "/api/v3/repos/owner/repo/pulls/1/merge-async/7c9e6679-7425-40de-944b-e07fc1f90ae7":
+						w.WriteHeader(c.polls[0].code)
+						w.Write([]byte(c.polls[0].body)) // nolint: errcheck
+						c.polls = c.polls[1:]
+					default:
+						t.Errorf("got unexpected request at %q", r.RequestURI)
+						http.Error(w, "not found", http.StatusNotFound)
+					}
+				}))
+
+			defer testServer.Close()
+
+			testServerURL, err := url.Parse(testServer.URL)
+			Ok(t, err)
+			client, err := github.New(testServerURL.Host, &github.UserCredentials{"user", "pass", ""}, github.Config{}, 0, logger)
+			Ok(t, err)
+			defer disableSSLVerification()()
+
+			err = client.MergePull(
+				logger,
+				models.PullRequest{
+					BaseRepo: models.Repo{
+						FullName: "owner/repo",
+						Owner:    "owner",
+						Name:     "repo",
+						VCSHost: models.VCSHost{
+							Type:     models.Github,
+							Hostname: "github.com",
+						},
+					},
+					Num:        1,
+					HeadCommit: "6dcb09b5b57875f334f61aebed695e2e4193db5e",
+				}, models.PullRequestOptions{})
+
+			Equals(t, c.expRequests, requests)
+			if c.expErr == "" {
+				Ok(t, err)
+			} else {
+				ErrContains(t, c.expErr, err)
+			}
+		})
+	}
+}
+
 // Test that if the pull request only allows a certain merge method that we
 // use that method
 func TestClient_MergePullCorrectMethod(t *testing.T) {
