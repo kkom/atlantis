@@ -1168,7 +1168,12 @@ func (g *Client) MergePull(logger logging.SimpleLogging, pull models.PullRequest
 func (g *Client) unmergedPullsBelow(logger logging.SimpleLogging, pull models.PullRequest) (unmerged []string, inStack bool) {
 	owner, name := pull.BaseRepo.Owner, pull.BaseRepo.Name
 	logger.Debug("GET /repos/%v/%v/stacks?pull_request=%d", owner, name, pull.Num)
-	stacks, resp, err := g.client.PullRequests.ListStacks(g.ctx, owner, name, &github.PullRequestListStacksOptions{PullRequest: pull.Num})
+	var stacks []pullStack
+	req, err := g.client.NewRequest(g.ctx, http.MethodGet, fmt.Sprintf("repos/%v/%v/stacks?pull_request=%d", owner, name, pull.Num), nil)
+	var resp *github.Response
+	if err == nil {
+		resp, err = g.client.Do(req, &stacks)
+	}
 	if err != nil {
 		// GitHub answers 404 where it has no stacks.
 		if resp != nil && resp.StatusCode == http.StatusNotFound {
@@ -1205,21 +1210,15 @@ func (g *Client) mergeStackedPull(logger logging.SimpleLogging, pull models.Pull
 	ctx, cancel := context.WithTimeout(g.ctx, mergeAsyncTimeout)
 	defer cancel()
 
-	request := github.PullRequestMergeAsyncRequest{
-		MergeMethod: &method,
-		MergeAction: github.Ptr("direct_merge"),
-	}
 	// GitHub cancels the merge if the head is no longer the commit that Atlantis applied.
-	if pull.HeadCommit != "" {
-		request.SHA = &pull.HeadCommit
-	}
+	request := asyncMergeRequest{MergeMethod: method, MergeAction: "direct_merge", SHA: pull.HeadCommit}
 	logger.Debug("PUT /repos/%v/%v/pulls/%d/merge-async", owner, name, num)
-	result, err := asyncMergeResult(g.client.PullRequests.MergeAsync(ctx, owner, name, num, request))
+	result, err := g.asyncMerge(ctx, http.MethodPut, fmt.Sprintf("repos/%v/%v/pulls/%d/merge-async", owner, name, num), request)
 	if err != nil {
 		return fmt.Errorf("merging pull request asynchronously: %w", err)
 	}
-	if result.GetStatus() == "pending" {
-		uuid := result.GetDetails().GetUUID()
+	if result.Status == "pending" {
+		uuid := result.Details.UUID
 		if uuid == "" {
 			return errors.New("merging pull request asynchronously: GitHub returned a pending merge without a uuid")
 		}
@@ -1227,31 +1226,59 @@ func (g *Client) mergeStackedPull(logger logging.SimpleLogging, pull models.Pull
 			return err
 		}
 	}
-	if result.GetStatus() != "merged" {
-		return fmt.Errorf("could not merge pull request: asynchronous merge ended %s: %s", result.GetStatus(), result.GetDetails().GetMessage())
+	if result.Status != "merged" {
+		return fmt.Errorf("could not merge pull request: asynchronous merge ended %s: %s", result.Status, result.Details.Message)
 	}
 	return nil
 }
 
-// asyncMergeResult returns the result of a call to an asynchronous merge
-// endpoint. go-github returns GitHub's 202 response as an AcceptedError that
-// holds the body.
-func asyncMergeResult(result *github.PullRequestMergeAsyncResult, _ *github.Response, err error) (*github.PullRequestMergeAsyncResult, error) {
+// go-github v88 has no methods for the stacks and asynchronous merge
+// endpoints, so these types hold the fields that Atlantis reads and writes.
+type pullStack struct {
+	PullRequests []struct {
+		Number   int               `json:"number"`
+		MergedAt *github.Timestamp `json:"merged_at"`
+	} `json:"pull_requests"`
+}
+
+type asyncMergeRequest struct {
+	MergeMethod string `json:"merge_method"`
+	MergeAction string `json:"merge_action"`
+	SHA         string `json:"sha,omitempty"`
+}
+
+type asyncMergeResult struct {
+	Status  string `json:"status"`
+	Details struct {
+		Message string `json:"message"`
+		UUID    string `json:"uuid"`
+	} `json:"details"`
+}
+
+// asyncMerge calls an asynchronous merge endpoint and returns its result.
+// go-github returns GitHub's 202 response as an AcceptedError that holds the
+// body.
+func (g *Client) asyncMerge(ctx context.Context, method string, url string, body any) (*asyncMergeResult, error) {
+	req, err := g.client.NewRequest(ctx, method, url, body)
+	if err != nil {
+		return nil, err
+	}
+	result := &asyncMergeResult{}
+	_, err = g.client.Do(req, result)
 	var accepted *github.AcceptedError
 	if errors.As(err, &accepted) {
-		result = &github.PullRequestMergeAsyncResult{}
 		err = json.Unmarshal(accepted.Raw, result)
 	}
 	return result, err
 }
 
 // waitForAsyncMerge polls an asynchronous merge until it is no longer pending.
-func (g *Client) waitForAsyncMerge(ctx context.Context, logger logging.SimpleLogging, pull models.PullRequest, uuid string) (*github.PullRequestMergeAsyncResult, error) {
+func (g *Client) waitForAsyncMerge(ctx context.Context, logger logging.SimpleLogging, pull models.PullRequest, uuid string) (*asyncMergeResult, error) {
 	owner, name, num := pull.BaseRepo.Owner, pull.BaseRepo.Name, pull.Num
 	for {
 		logger.Debug("GET /repos/%v/%v/pulls/%d/merge-async/%s", owner, name, num, uuid)
-		result, err := asyncMergeResult(g.client.PullRequests.GetMergeAsyncResult(ctx, owner, name, num, uuid))
-		if err == nil && result.GetStatus() != "pending" {
+		result, err := g.asyncMerge(ctx, http.MethodGet, fmt.Sprintf("repos/%v/%v/pulls/%d/merge-async/%s", owner, name, num, uuid), nil)
+		if err == nil && result.Status != "pending" {
 			return result, nil
 		}
 		// GitHub has accepted the merge, so a poll that can succeed later is retried until the timeout.
