@@ -1421,6 +1421,18 @@ func TestClient_MergePullStacked(t *testing.T) {
 				"GET /api/v3/repos/owner/repo/pulls/1/merge-async/7c9e6679-7425-40de-944b-e07fc1f90ae7",
 			},
 		},
+		"poll unauthorized": {
+			mergeMessage: stackedMessage,
+			stacks:       stackBottomMerged,
+			polls:        []poll{{401, `{"message":"Bad credentials"}`}},
+			expRequests: []string{
+				"PUT /api/v3/repos/owner/repo/pulls/1/merge",
+				"GET /api/v3/repos/owner/repo/stacks?pull_request=1",
+				"PUT /api/v3/repos/owner/repo/pulls/1/merge-async",
+				"GET /api/v3/repos/owner/repo/pulls/1/merge-async/7c9e6679-7425-40de-944b-e07fc1f90ae7",
+			},
+			expErr: "getting result of asynchronous merge 7c9e6679-7425-40de-944b-e07fc1f90ae7, which GitHub may still complete",
+		},
 		"failed": {
 			mergeMessage: stackedMessage,
 			stacks:       stackBottomMerged,

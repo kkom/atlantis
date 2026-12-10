@@ -36,7 +36,7 @@ const maxCommentLength = 65536
 const mergeAsyncTimeout = 5 * time.Minute
 
 // mergeAsyncPollInterval is a variable so that tests can shorten it.
-var mergeAsyncPollInterval = 2 * time.Second
+var mergeAsyncPollInterval = 5 * time.Second
 
 func (g *Client) IsAtlantisUser(_ models.Repo, user models.User) (bool, error) {
 	return g.user != "" && user.Username != "" && strings.EqualFold(g.user, user.Username), nil
@@ -1254,8 +1254,11 @@ func (g *Client) waitForAsyncMerge(ctx context.Context, logger logging.SimpleLog
 		if err == nil && result.GetStatus() != "pending" {
 			return result, nil
 		}
-		// GitHub has accepted the merge, so a failed poll is retried until the timeout.
+		// GitHub has accepted the merge, so a poll that can succeed later is retried until the timeout.
 		if err != nil {
+			if !isRetryablePollError(err) {
+				return nil, fmt.Errorf("getting result of asynchronous merge %s, which GitHub may still complete: %w", uuid, err)
+			}
 			logger.Warn("getting result of asynchronous merge %q failed, retrying with error %q", uuid, err)
 		}
 		select {
@@ -1264,6 +1267,18 @@ func (g *Client) waitForAsyncMerge(ctx context.Context, logger logging.SimpleLog
 		case <-time.After(mergeAsyncPollInterval):
 		}
 	}
+}
+
+// isRetryablePollError reports whether a later poll of an asynchronous merge
+// can succeed. A client error other than 404 or 429, such as the 401 of an
+// expired token, cannot. Rate limit and network errors are not ErrorResponses.
+func isRetryablePollError(err error) bool {
+	var errResp *github.ErrorResponse
+	if !errors.As(err, &errResp) || errResp.Response == nil {
+		return true
+	}
+	code := errResp.Response.StatusCode
+	return code >= 500 || code == http.StatusNotFound || code == http.StatusTooManyRequests
 }
 
 // MarkdownPullLink specifies the string used in a pull request comment to reference another pull request.
